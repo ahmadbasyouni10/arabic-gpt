@@ -4,8 +4,15 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 torch.manual_seed(1200)
-
 from bidi.algorithm import get_display
+
+max_iters = 3000
+eval_intervals = 300
+learning_rate = 1e-2
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("Using device: ", device)
+eval_iters = 200
+n_embd = 32
 
 with open("arabic.txt", 'r', encoding='utf-8') as f:
     text = f.read()
@@ -56,7 +63,22 @@ def get_batch(split: Split):
     startIndexes = torch.randint(len(data) - sequenceLength, (batchSize,))
     x = torch.stack([data[i:i+sequenceLength] for i in startIndexes])
     y = torch.stack([data[i+1:i+sequenceLength+1] for i in startIndexes])
+    x, y = x.to(device), y.to(device)
     return x, y
+
+torch.no_grad()
+def estimate_loss():
+    out = {}
+    m.eval()
+    for split in (Split.TRAIN, Split.VALIDATE):
+        losses = torch.zeros(eval_iters)
+        for k in range(eval_iters):
+            xb, yb = get_batch(split)
+            logits, loss = m(xb, yb)
+            losses[k] = loss.item()
+        out[split.value] = losses.mean()
+    m.train()
+    return out
 
 xb, yb = get_batch("train")
 print(f"inputs: {xb.shape}")
@@ -74,15 +96,21 @@ for sequence in range(batchSize):
 
 class NeuralNetwork(nn.Module):
 
-    def __init__(self, vocabSize):
+    def __init__(self):
         super().__init__()
-        self.token_embedding_table = nn.Embedding(vocabSize, vocabSize)
+        self.token_embedding_table = nn.Embedding(vocabSize, n_embd)
+        self.position_embedding_table = nn.Embedding(sequenceLength, n_embd)
+        self.lm_head = nn.Linear(n_embd, vocabSize)
         
     def forward(self, idx, targets=None):
-        logits = self.token_embedding_table(idx)
+        B, T = idx.shape
+        tok_emb = self.token_embedding_table(idx)
+        pos_emb = self.position_embedding_table(torch.arange(T, device=device))
+        x = tok_emb + pos_emb
+        logits = self.lm_head(x)
         if targets is None:
             loss = None
-        else:
+        else:  
             B, T, C = logits.shape
             logits = logits.view(B*T, C)
             targets = targets.view(B*T)
@@ -94,34 +122,73 @@ class NeuralNetwork(nn.Module):
             logits, loss = self(idx)
             logits = logits[:, -1, :]
             probs = F.softmax(logits, dim=1)
-            #idx_next = torch.multinomial(probs, num_samples=1)
-            idx_next = torch.argmax(probs, dim=1, keepdim=True)
+            idx_next = torch.multinomial(probs, num_samples=1)
+            #idx_next = torch.argmax(probs, dim=1, keepdim=True)
             idx = torch.cat((idx, idx_next), dim=1)
         return idx
-    
-m = NeuralNetwork(vocabSize)
+
+m = NeuralNetwork()
+m = m.to(device)
 logits, loss = m(xb, yb)
 print(logits.shape)
 print(loss)
-idx = torch.zeros((1, 1), dtype=torch.long)
+idx = torch.zeros((1, 1), dtype=torch.long, device=device)
 print(get_display(arabic_reshaper.reshape(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))))
 
-optimizer = torch.optim.AdamW(m.parameters(), lr=1e-3)
-for steps in range(15000):
+optimizer = torch.optim.AdamW(m.parameters(), lr=learning_rate)
+for step in range(max_iters):
+    if step % eval_intervals == 0:
+        losses = estimate_loss()
+        print(f"step {step}: train loss {losses['train']}, validate loss {losses['validate']}")
+
     xb, yb = get_batch(Split.TRAIN)
     logits, loss = m(xb, yb)
-    m.zero_grad(set_to_none=True)
+    optimizer.zero_grad(set_to_none=True)
     loss.backward()
     optimizer.step()
-    if steps % 10 == 0:
-        print(f"step {steps}, loss {loss.item()}")
+
+def print_token_probs(model, vocab, from_token, to_token=None, topk=10):
+    from_idx = vocab.index(from_token)
+    logits = model.token_embedding_table.weight[from_idx]
+    probs = F.softmax(logits, dim=0)
+    print(f"\nSoftmax probabilities for token {repr(from_token)} (index {from_idx}):")
+    top_indices = torch.topk(probs, topk).indices.tolist()
+    for idx in top_indices:
+        char = inttostr[idx]
+        prob = probs[idx].item()
+        print(f"Token: {repr(char)} (index {idx}), Probability: {prob:.4f}")
+    if to_token is not None:
+        to_idx = vocab.index(to_token)
+        print(f"\nProbability of transitioning from {repr(from_token)} to {repr(to_token)}: {probs[to_idx].item():.4f}")
+    print("\nFull logits:", logits)
 
 print(get_display(arabic_reshaper.reshape(decode(m.generate(idx, max_new_tokens=400)[0].tolist()))))
-newlineIdx = vocab.index("\n")
-print(newlineIdx)
-new_line_probs = m.token_embedding_table.weight[newlineIdx]
-probs = F.softmax(new_line_probs, dim=0)
-print(probs)
-spaceIdx = vocab.index(" ")
-print(f"Probability of new line token after newline: {probs[newlineIdx].item()}")
-print(new_line_probs)
+#print_token_probs(m, vocab, '\n', ' ')
+
+B, T, C = 4, 8, 2
+x = torch.randn(B, T, C)
+x.shape
+
+xbow = torch.zeros((B, T, C))
+for b in range(B):
+    for t in range(T):
+        xprev = x[b, :t+1] 
+        xbow[b, t] = torch.mean(xprev, dim=0)
+
+print(x)
+print(xbow)
+
+wei = torch.tril(torch.ones(T, T))
+wei = wei / wei.sum(1, keepdim=True)
+print(wei)
+print(x)
+xbow2 = wei @ x
+print(xbow2)
+print(torch.allclose(xbow, xbow2))
+
+tril = torch.tril(torch.ones(T, T))
+wei = torch.zeros((T, T))
+wei = wei.masked_fill(tril == 0, float('-inf'))
+wei = F.softmax(wei, dim=1) 
+xbow3 = wei @ x
+print(torch.allclose(xbow, xbow3))

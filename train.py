@@ -46,7 +46,7 @@ for i in range(1, sequenceLength+1):
     targetDecoded = get_display(arabic_reshaper.reshape(decode([target.item()])))
     print(f"example #{i} for model to learn from one sequence of sequence length = {sequenceLength}, input={context, contextDecoded}, target={target, targetDecoded}")
 
-batchSize = 4
+batchSize = 32
 class Split(Enum):
     TRAIN = "train"
     VALIDATE = "validate"
@@ -78,15 +78,50 @@ class NeuralNetwork(nn.Module):
         super().__init__()
         self.token_embedding_table = nn.Embedding(vocabSize, vocabSize)
         
-    def forward(self, idx, targets):
+    def forward(self, idx, targets=None):
         logits = self.token_embedding_table(idx)
-        B, T, C = logits.shape
-        logits = logits.view(B*T, C)
-        targets = targets.view(B*T)
-        loss = F.cross_entropy(logits, targets)
+        if targets is None:
+            loss = None
+        else:
+            B, T, C = logits.shape
+            logits = logits.view(B*T, C)
+            targets = targets.view(B*T)
+            loss = F.cross_entropy(logits, targets)
         return logits, loss
-
+    
+    def generate(self, idx, max_new_tokens):
+        for i in range(max_new_tokens):
+            logits, loss = self(idx)
+            logits = logits[:, -1, :]
+            probs = F.softmax(logits, dim=1)
+            #idx_next = torch.multinomial(probs, num_samples=1)
+            idx_next = torch.argmax(probs, dim=1, keepdim=True)
+            idx = torch.cat((idx, idx_next), dim=1)
+        return idx
+    
 m = NeuralNetwork(vocabSize)
 logits, loss = m(xb, yb)
 print(logits.shape)
 print(loss)
+idx = torch.zeros((1, 1), dtype=torch.long)
+print(get_display(arabic_reshaper.reshape(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))))
+
+optimizer = torch.optim.AdamW(m.parameters(), lr=1e-3)
+for steps in range(15000):
+    xb, yb = get_batch(Split.TRAIN)
+    logits, loss = m(xb, yb)
+    m.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    if steps % 10 == 0:
+        print(f"step {steps}, loss {loss.item()}")
+
+print(get_display(arabic_reshaper.reshape(decode(m.generate(idx, max_new_tokens=400)[0].tolist()))))
+newlineIdx = vocab.index("\n")
+print(newlineIdx)
+new_line_probs = m.token_embedding_table.weight[newlineIdx]
+probs = F.softmax(new_line_probs, dim=0)
+print(probs)
+spaceIdx = vocab.index(" ")
+print(f"Probability of new line token after newline: {probs[newlineIdx].item()}")
+print(new_line_probs)

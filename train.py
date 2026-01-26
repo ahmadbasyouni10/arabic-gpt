@@ -6,13 +6,13 @@ from torch.nn import functional as F
 torch.manual_seed(1200)
 from bidi.algorithm import get_display
 
-max_iters = 15000
-eval_intervals = 300
+max_iters = 5000
+eval_intervals = 500
 learning_rate = 3e-4
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("Using device: ", device)
 eval_iters = 200
-n_embd = 128
+n_embd = 384
 
 with open("arabic.txt", 'r', encoding='utf-8') as f:
     text = f.read()
@@ -39,7 +39,7 @@ n = int(0.9*len(data))
 trainData = data[:n]
 validateData = data[n:]
 
-sequenceLength = 128
+sequenceLength = 256
 firstSequence = trainData[:sequenceLength+1]
 print(f"First sequence: {firstSequence}")
 firstSequenceDecoded = get_display(arabic_reshaper.reshape(decode(firstSequence.tolist())))
@@ -88,6 +88,7 @@ class Head(nn.Module):
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
         self.register_buffer("tril", torch.tril(torch.ones(sequenceLength, sequenceLength)))
+        self.dropout = nn.Dropout(0.2)
 
     def forward(self, x):
         B, T, C = x.shape
@@ -96,6 +97,7 @@ class Head(nn.Module):
         wei = q @ k.transpose(-2, -1) * C**-0.5
         wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
         wei = F.softmax(wei, dim=-1)
+        wei = self.dropout(wei)
         v = self.value(x)
         out = wei @ v
         return out
@@ -104,9 +106,23 @@ class MultiHeadAttention(nn.Module):
     def __init__(self, num_heads, head_size):
         super().__init__()
         self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+        self.proj = nn.Linear(n_embd, n_embd)
+        self.dropout = nn.Dropout(0.2)
+    def forward(self, x):
+        return self.dropout(self.proj(torch.cat([h(x) for h in self.heads], dim=-1)))
+    
+class FeedForward(nn.Module):
+    def __init__(self, n_embd):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_embd, n_embd*4),
+            nn.ReLU(),
+            nn.Linear(n_embd*4, n_embd),
+            nn.Dropout(0.2),
+        )
         
     def forward(self, x):
-        return torch.cat([h(x) for h in self.heads], dim=-1)
+        return self.net(x)
 
 xb, yb = get_batch("train")
 print(f"inputs: {xb.shape}")
@@ -122,13 +138,36 @@ for sequence in range(batchSize):
         target = yb[sequence, t]
         print(f"When input is {context.tolist()} the target: {target}")
 
+class Block(nn.Module):
+    def __init__(self, n_embd, n_head):
+        super().__init__()
+        head_size = n_embd // n_head
+        self.sa = MultiHeadAttention(n_head, head_size)
+        self.ffw = FeedForward(n_embd)
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
+        
+    def forward(self, x):
+        x = x + self.sa(self.ln1(x))
+        x = x + self.ffw(self.ln2(x))
+        return x
+    
 class NeuralNetwork(nn.Module):
 
     def __init__(self):
         super().__init__()
         self.token_embedding_table = nn.Embedding(vocabSize, n_embd)
         self.position_embedding_table = nn.Embedding(sequenceLength, n_embd)
-        self.selfattentionhead = MultiHeadAttention(num_heads=4, head_size=n_embd//4)
+        # TODO: make this a hyper parameter later 
+        self.blocks = nn.Sequential(
+            Block(n_embd, 6),
+            Block(n_embd, 6),   
+            Block(n_embd, 6),
+            Block(n_embd, 6),
+            Block(n_embd, 6),
+            Block(n_embd, 6),
+        )
+        self.ln_f  = nn.LayerNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, vocabSize)
         
     def forward(self, idx, targets=None):
@@ -136,7 +175,8 @@ class NeuralNetwork(nn.Module):
         tok_emb = self.token_embedding_table(idx)
         pos_emb = self.position_embedding_table(torch.arange(T, device=device))
         x = tok_emb + pos_emb
-        x = self.selfattentionhead(x)
+        x = self.blocks(x)
+        x = self.ln_f(x)
         logits = self.lm_head(x)
         if targets is None:
             loss = None
@@ -159,6 +199,8 @@ class NeuralNetwork(nn.Module):
 
 m = NeuralNetwork()
 m = m.to(device)
+totalParams = sum(p.numel() for p in m.parameters())
+print()
 logits, loss = m(xb, yb)
 print(logits.shape)
 print(loss)
@@ -240,3 +282,13 @@ wei = F.softmax(wei, dim=1)
 v = value(x)
 out = wei @ v
 print(out.shape)
+
+def count_parameters(model):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    
+    print(f"Total parameters: {total:,}")
+    print(f"Trainable parameters: {trainable:,}")
+    print(f"Model size: {total * 4 / 1024 / 1024:.2f} MB (float32)")
+    
+    return total

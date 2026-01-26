@@ -6,13 +6,13 @@ from torch.nn import functional as F
 torch.manual_seed(1200)
 from bidi.algorithm import get_display
 
-max_iters = 3000
+max_iters = 15000
 eval_intervals = 300
-learning_rate = 1e-2
+learning_rate = 3e-4
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("Using device: ", device)
 eval_iters = 200
-n_embd = 32
+n_embd = 128
 
 with open("arabic.txt", 'r', encoding='utf-8') as f:
     text = f.read()
@@ -39,12 +39,12 @@ n = int(0.9*len(data))
 trainData = data[:n]
 validateData = data[n:]
 
-sequenceLength = 8
+sequenceLength = 128
 firstSequence = trainData[:sequenceLength+1]
 print(f"First sequence: {firstSequence}")
 firstSequenceDecoded = get_display(arabic_reshaper.reshape(decode(firstSequence.tolist())))
 print(f"First sequence before tokenized: {firstSequenceDecoded}")
-x = trainData[:sequenceLength+1]
+x = trainData[:sequenceLength+1] 
 y = trainData[1:sequenceLength+1]
 for i in range(1, sequenceLength+1):
     context = x[:i]
@@ -53,7 +53,7 @@ for i in range(1, sequenceLength+1):
     targetDecoded = get_display(arabic_reshaper.reshape(decode([target.item()])))
     print(f"example #{i} for model to learn from one sequence of sequence length = {sequenceLength}, input={context, contextDecoded}, target={target, targetDecoded}")
 
-batchSize = 32
+batchSize = 64
 class Split(Enum):
     TRAIN = "train"
     VALIDATE = "validate"
@@ -80,6 +80,34 @@ def estimate_loss():
     m.train()
     return out
 
+
+class Head(nn.Module):
+    def __init__(self, head_size):
+        super().__init__()
+        self.key = nn.Linear(n_embd, head_size, bias=False)
+        self.query = nn.Linear(n_embd, head_size, bias=False)
+        self.value = nn.Linear(n_embd, head_size, bias=False)
+        self.register_buffer("tril", torch.tril(torch.ones(sequenceLength, sequenceLength)))
+
+    def forward(self, x):
+        B, T, C = x.shape
+        k = self.key(x)
+        q = self.query(x)
+        wei = q @ k.transpose(-2, -1) * C**-0.5
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+        wei = F.softmax(wei, dim=-1)
+        v = self.value(x)
+        out = wei @ v
+        return out
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, num_heads, head_size):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+        
+    def forward(self, x):
+        return torch.cat([h(x) for h in self.heads], dim=-1)
+
 xb, yb = get_batch("train")
 print(f"inputs: {xb.shape}")
 print(xb)
@@ -100,6 +128,7 @@ class NeuralNetwork(nn.Module):
         super().__init__()
         self.token_embedding_table = nn.Embedding(vocabSize, n_embd)
         self.position_embedding_table = nn.Embedding(sequenceLength, n_embd)
+        self.selfattentionhead = MultiHeadAttention(num_heads=4, head_size=n_embd//4)
         self.lm_head = nn.Linear(n_embd, vocabSize)
         
     def forward(self, idx, targets=None):
@@ -107,6 +136,7 @@ class NeuralNetwork(nn.Module):
         tok_emb = self.token_embedding_table(idx)
         pos_emb = self.position_embedding_table(torch.arange(T, device=device))
         x = tok_emb + pos_emb
+        x = self.selfattentionhead(x)
         logits = self.lm_head(x)
         if targets is None:
             loss = None
@@ -119,7 +149,7 @@ class NeuralNetwork(nn.Module):
     
     def generate(self, idx, max_new_tokens):
         for i in range(max_new_tokens):
-            logits, loss = self(idx)
+            logits, loss = self(idx[:, -sequenceLength:])
             logits = logits[:, -1, :]
             probs = F.softmax(logits, dim=1)
             idx_next = torch.multinomial(probs, num_samples=1)
@@ -192,3 +222,21 @@ wei = wei.masked_fill(tril == 0, float('-inf'))
 wei = F.softmax(wei, dim=1) 
 xbow3 = wei @ x
 print(torch.allclose(xbow, xbow3))
+
+B,T,C = 4,8,32
+x = torch.randn(B,T,C)
+head_size = 16
+value = nn.Linear(C, head_size, bias=False)
+key = nn.Linear(C, head_size, bias=False)
+query = nn.Linear(C, head_size, bias=False)
+k = key(x)
+q = query(x)
+wei = q @ k.transpose(-2, -1) 
+
+tril = torch.tril(torch.ones(T, T))
+#wei = torch.zeros((T, T))
+wei = wei.masked_fill(tril == 0, float('-inf'))
+wei = F.softmax(wei, dim=1) 
+v = value(x)
+out = wei @ v
+print(out.shape)

@@ -5,6 +5,8 @@ import torch.nn as nn
 from torch.nn import functional as F
 torch.manual_seed(1200)
 from bidi.algorithm import get_display
+from tokenizer import CharTokenizer
+
 
 max_iters = 5000
 eval_intervals = 500
@@ -20,8 +22,9 @@ with open("arabic.txt", 'r', encoding='utf-8') as f:
 print("length of chars of dataset", len(text))
 print(get_display(arabic_reshaper.reshape((text[:1000]))))
 
-vocab = sorted(list(set(text)))
-vocabSize = len(vocab)
+tokenizer = CharTokenizer(text)
+vocab = tokenizer.vocab
+vocabSize = tokenizer.vocab_size
 print("Vocab Size: ", vocabSize)
 print("Vocab: ", vocab)
 
@@ -292,3 +295,6 @@ def count_parameters(model):
     print(f"Model size: {total * 4 / 1024 / 1024:.2f} MB (float32)")
     
     return total
+
+total_params = count_parameters(m)
+print(f"Total parameters in the model: {total_params}")
